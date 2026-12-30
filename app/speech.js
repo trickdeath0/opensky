@@ -1,4 +1,5 @@
 const { canPreviewSpeech } = require("./local-services");
+const { directedAtAssistant, immediate } = require("./directed");
 
 // The renderer sends 20 ms mono PCM16 blocks at the provider’s native rate.
 function wave(data, rate = 24000) {
@@ -90,7 +91,7 @@ const noiseAnswers = 3;
 const clipState = [
   ...["parts", "active", "loud", "quiet", "attempts", "partialBlocks", "sound"],
   ...["limit", "overflow"],
-  ...["pending", "partialRequest", "held", "late", "skipPreviews"],
+  ...["pending", "partialRequest", "held", "aside", "late", "skipPreviews"],
   ...["blocks", "steady", "checked", "noises"],
 ];
 class Speech {
@@ -159,10 +160,15 @@ class Speech {
     const { blocks } = this;
     this.partialRequest = request;
     this.read(request)
-      .then((text) => {
+      .then(async (text) => {
         if (this.partialRequest !== request) return;
-        this.heard(text || request.uncertain, blocks);
-        if (text) this.onPartial(text);
+        await this.heard(text || request.uncertain, blocks, false);
+        if (
+          text &&
+          !this.held &&
+          (!this.aside || immediate(text, this.language))
+        )
+          this.onPartial(text);
       })
       .catch(() => {})
       .finally(() => {
@@ -212,15 +218,19 @@ class Speech {
         (text) => (pending.text = text),
         (error) => (pending.error = error),
       )
-      .then(() => {
+      .then(async () => {
         pending.settled = true;
         if (this.pending === pending) {
           if (!pending.error)
-            this.heard(pending.text || pending.uncertain, blocks);
+            await this.heard(
+              pending.text || pending.uncertain,
+              blocks,
+              pending.last,
+            );
           this.decide();
         }
         const clip = this.late.find((late) => late.pending === pending);
-        if (clip) this.arrive(clip);
+        if (clip) await this.arrive(clip);
         return pending.text;
       });
   }
@@ -240,15 +250,45 @@ class Speech {
     );
   }
   // `blocks` is how much of the clip was read.
-  heard(speech, blocks) {
-    if (!this.held) return;
+  async heard(speech, blocks, last = true) {
+    if (!this.held && !this.aside) return;
     // A command withheld because its language was unclear is still speech.
     if (!speech) {
       if (this.undecided) this.noises++;
       this.checked = Math.max(this.checked, blocks);
       return;
     }
+    // Stop and a built-in command take over at once. Other words wait until
+    // the utterance ends, then a local model says whether they are for Opensky.
+    if (
+      this.classify &&
+      typeof speech === "string" &&
+      !immediate(speech, this.language) &&
+      !last
+    )
+      return;
+    const turn = (this.classifyTurn = (this.classifyTurn || 0) + 1);
+    let mine = true;
+    try {
+      mine =
+        typeof speech !== "string" ||
+        (await directedAtAssistant(speech, {
+          ask: this.classify,
+          language: this.language,
+          task: typeof this.task === "function" ? this.task() : this.task,
+          signal: this.pending?.controller.signal,
+        }));
+    } catch {
+      mine = true;
+    }
+    if (turn !== this.classifyTurn || (!this.held && !this.aside)) return;
+    if (!mine) {
+      this.aside = true;
+      this.held = false;
+      return;
+    }
     this.held = false;
+    this.aside = false;
     this.interject();
   }
   // The new instruction takes over. start() forgets every clip, and the person
@@ -262,10 +302,24 @@ class Speech {
   }
   // A clip that ended before it was turned into text. If that failed, nobody
   // knows what was said. It could have been “stop”.
-  arrive(clip) {
+  async arrive(clip) {
     this.late = this.late.filter((late) => late !== clip);
     if (!clip.pending.text && !clip.pending.error && !clip.pending.uncertain)
       return;
+    if (clip.pending.text && !clip.pending.error) {
+      let mine = true;
+      try {
+        mine = await directedAtAssistant(clip.pending.text, {
+          ask: this.classify,
+          language: this.language,
+          task: typeof this.task === "function" ? this.task() : this.task,
+          signal: clip.pending.controller.signal,
+        });
+      } catch {
+        mine = true;
+      }
+      if (!mine) return;
+    }
     this.interject();
     this.submit(clip.audio, clip.pending);
   }
@@ -285,16 +339,16 @@ class Speech {
   }
   end() {
     if (this.pending?.stale) this.discardTranscript();
-    const { held, wordless } = this;
-    if (held && !this.pending) this.hear(true);
+    const { held, aside, wordless } = this;
+    if ((held || aside) && !this.pending) this.hear(true);
     // The submitted turn now owns cancellation of the local request.
     const { pending } = this;
     this.pending = null;
     const audio = wave(Buffer.concat(this.parts), this.rate);
     if (pending) pending.brief = this.sound < briefBlocks;
     this.clear();
-    if (held) {
-      const clip = { audio, pending, wordless };
+    if (held || aside) {
+      const clip = { audio, pending, wordless, aside };
       this.late.push(clip);
       if (pending.settled) this.arrive(clip);
       return;
@@ -305,6 +359,7 @@ class Speech {
     this.submit(audio, pending);
   }
   reset() {
+    this.classifyTurn = (this.classifyTurn || 0) + 1;
     this.clear();
     for (const { pending } of this.late) pending.controller.abort();
     this.late = [];
@@ -316,6 +371,7 @@ class Speech {
     this.discardTranscript();
     this.discardPartial();
     this.held = false;
+    this.aside = false;
     // How long this clip is, where its last long sound was, how much of it was
     // read without finding words, and how often.
     this.blocks = this.steady = this.checked = this.noises = 0;

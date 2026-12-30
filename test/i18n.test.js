@@ -227,6 +227,7 @@ test("an error somebody can read as written is translated", () => {
     "The X server can't tell.",
     "The X server closed the connection.",
     "The server stopped.",
+    "The speech classifier only talks to this computer.",
     "The update manifest does not match the release.",
     "Too slow",
     "Typing only.",

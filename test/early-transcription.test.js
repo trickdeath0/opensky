@@ -605,7 +605,7 @@ function talker(local) {
   if (local)
     speech.useLocalTranscription(async () => {
       reads++;
-      return "words";
+      return "Scroll down";
     });
   const say = async (seconds, loud = true) => {
     for (let i = 0; i < seconds * 50; i++) {
@@ -682,7 +682,7 @@ test("a late first half doesn’t let the rest of a long request cancel it", asy
     () => true,
   );
   speech.useLocalTranscription(
-    () => new Promise((resolve) => (answer = () => resolve("words"))),
+    () => new Promise((resolve) => (answer = () => resolve("Scroll down"))),
   );
   const say = async (seconds) => {
     for (let i = 0; i < seconds * 50; i++) {
@@ -709,6 +709,97 @@ test("a noise never interrupts the work under way", async () => {
   }
   assert.deepEqual(events, []);
   assert.equal(speech.unclear, false);
+});
+
+function judge(speech, aside) {
+  const asked = [];
+  speech.task = () => "calculate 12 times 7";
+  speech.classify = async (prompt) => {
+    asked.push(prompt);
+    const heard = /The new speech is:\n([\s\S]*?)\nThe speech may/.exec(
+      prompt,
+    )?.[1];
+    return JSON.stringify({ toAssistant: !aside.has(heard) });
+  };
+  return asked;
+}
+
+test("talk to somebody else does not interrupt the work, but a new request does", async () => {
+  const aside = new Set([
+    "Look how it does the calculation I asked for",
+    "תראו איך הוא מבצע את החישוב שאמרתי לו",
+    "Yeah I’ll be there in five minutes",
+    "כן אני בדרך עוד חמש דקות",
+    "Hold on, I’m on the phone",
+    "Je suis au téléphone, deux minutes",
+    "Estoy al teléfono, un momento",
+    "Ich bin kurz am Telefon",
+    "أنا على الهاتف دقيقة",
+    "我在打电话，等一下",
+    "電話中だからちょっと待って",
+  ]);
+  for (const [text, interrupts] of [
+    ...[...aside].map((line) => [line, false]),
+    ["Play a song on Spotify", true],
+    ["תעביר לי שיר בספוטיפיי", true],
+    ["Add another number to the exercise", true],
+    ["תוסיף עוד מספר לתרגיל", true],
+    ["Ajoute encore un nombre", true],
+    ["Añade otro número", true],
+    ["Füge noch eine Zahl hinzu", true],
+    ["أضف رقمًا آخر", true],
+    ["再加一个数字", true],
+    ["もう一つ数字を足して", true],
+    ["make it blue instead", true],
+    ["Stop.", true],
+  ]) {
+    const { speech, events, input } = busySpeech(async () => text);
+    const asked = judge(speech, aside);
+    await input(20, 20);
+    await input(70);
+    if (interrupts) {
+      assert.equal(events[0], "start", text);
+      assert.equal(events.at(-1), "submit " + text, text);
+    } else assert.deepEqual(events, [], text);
+    if (text === "Stop.") assert.deepEqual(asked, []);
+    else {
+      assert.equal(asked.length, 1, text);
+      assert.match(asked[0], /calculate 12 times 7/);
+      assert.match(
+        asked[0],
+        new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      );
+    }
+  }
+});
+
+test("the local model decides, not a list of words", async () => {
+  for (const [answer, text, interrupts] of [
+    ['{"toAssistant":false}', "Play a song on Spotify", false],
+    ['{"toAssistant":true}', "Hold on, I’m on the phone", true],
+  ]) {
+    const { speech, events, input } = busySpeech(async () => text);
+    speech.classify = async () => answer;
+    await input(20, 20);
+    await input(70);
+    if (interrupts) {
+      assert.equal(events[0], "start", text);
+      assert.equal(events.at(-1), "submit " + text, text);
+    } else assert.deepEqual(events, [], text);
+  }
+});
+
+test("if the local model cannot say, the work stops", async () => {
+  const { speech, events, input } = busySpeech(
+    async () => "Hold on, I’m on the phone",
+  );
+  speech.classify = async () => {
+    throw Error("The local model took too long.");
+  };
+  await input(20, 20);
+  await input(70);
+  assert.equal(events[0], "start");
+  assert.equal(events.at(-1), "submit Hold on, I’m on the phone");
 });
 
 test("words interrupt the work under way as soon as they’re recognized", async () => {

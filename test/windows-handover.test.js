@@ -2451,13 +2451,18 @@ test("Stop or new speech during a local reply invalidates the old action", async
     const { desk, client, push, reply } = await localReply(t);
     client.speech.recognize = async () => "Make it blue";
     if (interrupt === "stop") desk.api.stop();
-    else if (interrupt === "speech") push(14, true);
-    else desk.later(1, desk.api.stop);
+    else if (interrupt === "speech") {
+      push(14, true);
+      // With a local classifier, other words wait until the utterance ends.
+      push(60);
+      await new Promise(setImmediate);
+    } else desk.later(1, desk.api.stop);
     await reply({ ...click, effect: "none" });
     assert.equal(desk.bar.isVisible(), true);
     assert.equal(desk.api.voice, interrupt === "speech");
     assert.deepEqual(desk.sent, []);
-    assert.deepEqual(desk.ended, []);
+    // After the pause, the new words can already be the next request.
+    if (interrupt !== "speech") assert.deepEqual(desk.ended, []);
     assert.ok(!desk.asked);
   }
 });
@@ -2471,7 +2476,7 @@ test("a sound holds back the next action only until it’s clear what it was", a
     // The rest of the sound arrives while the answer is about to be used.
     desk.later(40, () => push(4, true));
     // It’s over a moment later. The microphone also delivers the quiet.
-    desk.later(80, () => push(10));
+    desk.later(80, () => push(60));
     await reply({ ...click, effect: "none" });
     assert.deepEqual(desk.sent, words ? [] : [["click"]]);
     assert.equal(desk.api.voice, true);

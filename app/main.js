@@ -114,6 +114,7 @@ const { Hotkey, labels } = require("./hotkey");
 const { useConnectorFolder, installConnector } = require("./connector");
 const codex = require("./codex");
 const { OnDevice } = require("./on-device");
+const { askLocal } = require("./directed");
 const { Setup } = require("./setup-window");
 const { Presence } = require("./presence");
 const { normalizeBaseUrl } = require("./gateway-url");
@@ -3235,6 +3236,40 @@ function configured() {
 // Whether the private AI needs long for a picture on this computer. It stays
 // true when the connection closes and opens again.
 const privatePace = { slow: false };
+// Classification stays on this computer. A cloud model never sees these words
+// just to decide whether they were meant for Opensky.
+async function classifySpeech(prompt, signal) {
+  const mode = provider();
+  const chosen = modelSettings(config, providerEnv)[mode];
+  if (mode === "studio")
+    return askLocal(prompt, {
+      url: endpoint("studio") + "/v1/chat/completions",
+      model: chosen,
+      studio: true,
+      request: fetch,
+      signal,
+    });
+  if (mode === "ollama")
+    return askLocal(prompt, {
+      url: endpoint("ollama") + "/api/chat",
+      model: chosen,
+      studio: false,
+      request: fetch,
+      signal,
+    });
+  if (onDevice?.complete() && onDevice.server.available()) {
+    const own = await onDevice.start();
+    return askLocal(prompt, {
+      url: own + "/v1/chat/completions",
+      model: "qwen3-vl-2b",
+      studio: true,
+      request: fetch,
+      signal,
+    });
+  }
+  return null;
+}
+
 function connect() {
   if (waylandOnly) throw Error(tr(localOnlyMessage));
   if (!configured())
@@ -3530,6 +3565,11 @@ function connect() {
     },
     arm,
   });
+  if (client.speech?.recognize) {
+    client.speech.language = languageCode(config.language);
+    client.speech.task = () => request?.text || "";
+    client.speech.classify = classifySpeech;
+  }
   return (live = client);
 }
 ipcMain.handle("settings", (event) => {
